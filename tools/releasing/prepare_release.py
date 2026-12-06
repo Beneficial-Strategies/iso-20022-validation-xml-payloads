@@ -30,7 +30,7 @@ import os
 import re
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 DESIGN_LABELS = {"redesign"}
@@ -234,9 +234,38 @@ def run(*args):
     return subprocess.run(args, check=True, capture_output=True, text=True).stdout.strip()
 
 
+def latest_tag(tags):
+    """The highest version among `tags`; a stable version ranks above its own pre-releases (v1.0.0 above v1.0.0-alpha).
+    git's own version sort puts v1.0.0-alpha above v1.0.0, so the notes of a release repeated those of the stable one."""
+    def rank(tag):
+        design, breaking, compatible, suffix = parse_version(tag[1:])
+        return design, breaking, compatible, suffix == "", suffix
+
+    versions = []
+    for tag in tags:
+        try:
+            rank(tag)
+        except ValueError:
+            continue
+        versions.append(tag)
+    return max(versions, key=rank) if versions else None
+
+
 def last_tag():
-    tags = run("git", "tag", "--list", "v*", "--sort=-v:refname").split()
-    return tags[0] if tags else None
+    return latest_tag(run("git", "tag", "--list", "v*").split())
+
+
+def release_cutoff(tag):
+    """When the notes of `tag` ended: the later of the tag's commit and the commit that added its heading to CHANGELOG.md.
+    A squash merge puts that heading on a newer commit than the one the tag was first made on."""
+    cutoff = run("git", "log", "-1", "--format=%cI", tag)
+    try:
+        merged = run("git", "log", "-1", "--format=%cI", f"-S## {tag[1:]} ", "--", "CHANGELOG.md")
+    except subprocess.CalledProcessError:
+        merged = ""
+    if not merged:
+        return cutoff
+    return max(cutoff, merged, key=datetime.fromisoformat)
 
 
 def fetch(since_iso):
@@ -268,7 +297,7 @@ def main():
 
     root = Path(run("git", "rev-parse", "--show-toplevel"))
     tag = args.since or last_tag()
-    since = run("git", "log", "-1", "--format=%cI", tag) if tag else "1970-01-01T00:00:00Z"
+    since = release_cutoff(tag) if tag else "1970-01-01T00:00:00Z"
     issues, prs_by_issue = fetch(since)
     entries = build_entries(issues, prs_by_issue)
     if args.stable and args.suffix is not None:
